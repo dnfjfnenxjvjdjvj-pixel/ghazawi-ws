@@ -1,78 +1,81 @@
-const express = require("express");
-const http = require("http");
-const WebSocket = require("ws");
-const { WebcastPushConnection } = require("tiktok-live-connector");
+const express = require('express');
+const http = require('http');
+const { WebSocketServer } = require('ws');
 
 const app = express();
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocketServer({ server });
 
-const PORT = process.env.PORT || 3000;
-const TIKTOK_USERNAME = (process.env.TIKTOK_USERNAME || "").replace(/^@/, "").trim();
+const PORT = process.env.PORT || 10000;
+const TIKTOK_USERNAME = (process.env.TIKTOK_USERNAME || 'one.state.administrator')
+  .replace(/^@/, '')
+  .trim();
 
-app.get("/", (req, res) => {
-  res.send("ghazawi-ws is live");
+app.get('/', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'ghazawi-ws',
+    username: TIKTOK_USERNAME,
+    clients: wss.clients.size,
+  });
 });
 
 function broadcast(payload) {
-  const data = JSON.stringify(payload);
-  wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(data);
+  const msg = JSON.stringify(payload);
+  for (const client of wss.clients) {
+    if (client.readyState === 1) {
+      client.send(msg);
     }
-  });
+  }
 }
 
-wss.on("connection", (ws) => {
-  ws.send(JSON.stringify({ type: "status", message: "connected" }));
+wss.on('connection', (socket) => {
+  socket.send(JSON.stringify({ type: 'connected', username: TIKTOK_USERNAME }));
 });
 
-server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-  startTikTokListener();
-});
+async function startTikTokListener() {
+  try {
+    const pkg = await import('tiktok-live-connector');
+    const Connector =
+      pkg.TikTokLiveConnection ||
+      pkg.WebcastPushConnection ||
+      pkg.default?.TikTokLiveConnection ||
+      pkg.default?.WebcastPushConnection ||
+      pkg.default;
 
-function startTikTokListener() {
-  if (!TIKTOK_USERNAME) {
-    console.log("TIKTOK_USERNAME is not set yet.");
-    return;
-  }
-
-  const tiktok = new WebcastPushConnection(TIKTOK_USERNAME);
-
-  tiktok
-    .connect()
-    .then((state) => {
-      console.log(`Connected to TikTok LIVE @${TIKTOK_USERNAME} (roomId: ${state.roomId})`);
-      broadcast({ type: "tiktok_status", status: "connected", username: TIKTOK_USERNAME });
-    })
-    .catch((err) => {
-      console.error("TikTok connect error:", err.message || err);
-      broadcast({ type: "tiktok_status", status: "disconnected", error: err.message || String(err) });
-      setTimeout(startTikTokListener, 15000);
-    });
-
-  tiktok.on("gift", (data) => {
-    // في الهدايا المتكررة، ننتظر انتهاء الكومبو أو نرسل عند giftType !== 1
-    if (data.giftType === 1 && !data.repeatEnd) {
+    if (typeof Connector !== 'function') {
+      console.error('Connector export mismatch. Keys:', Object.keys(pkg));
       return;
     }
 
-    const payload = {
-      type: "gift",
-      senderName: data.nickname || data.uniqueId || "مشاهد",
-      uniqueId: data.uniqueId || "",
-      giftName: data.giftName || "هدية",
-      repeatCount: data.repeatCount || 1,
-      avatarUrl: data.profilePictureUrl || ""
-    };
+    const tiktok = new Connector(TIKTOK_USERNAME);
 
-    console.log("Gift received:", payload);
-    broadcast(payload);
-  });
+    tiktok.on('gift', (data) => {
+      broadcast({ type: 'gift', data });
+    });
 
-  tiktok.on("disconnected", () => {
-    console.log("TikTok LIVE disconnected, retrying...");
-    setTimeout(startTikTokListener, 10000);
-  });
+    tiktok.on('chat', (data) => {
+      broadcast({ type: 'chat', data });
+    });
+
+    tiktok.on('error', (err) => {
+      console.error('TikTok error:', err?.message || err);
+    });
+
+    tiktok.on('disconnected', () => {
+      console.warn('TikTok disconnected, retrying in 15s...');
+      setTimeout(startTikTokListener, 15000);
+    });
+
+    await tiktok.connect();
+    console.log(`Connected to TikTok LIVE: @${TIKTOK_USERNAME}`);
+  } catch (err) {
+    console.error('TikTok connection failed:', err?.message || err);
+    setTimeout(startTikTokListener, 15000);
+  }
 }
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server running on port ${PORT}`);
+  startTikTokListener();
+});
